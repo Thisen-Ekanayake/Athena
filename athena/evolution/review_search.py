@@ -8,12 +8,18 @@ none of the papers that define the area. Now:
 1. **Plan.** The model turns the question into a few short searches (the names a researcher would type: "HalOmi",
    "hallucination neural machine translation") and the distinct parts the review must cover. Without the model,
    the question is split at its commas and conjunctions (``rule_concepts``).
-2. **Search.** Semantic Scholar for every search, arXiv for the first two, Athena's library for the question.
+2. **Search.** Semantic Scholar for every search, arXiv for the first two, Athena's library for the question. The
+   first two also go to Semantic Scholar's bulk search, most cited first: its relevance search returns papers
+   whose titles repeat the query, mostly recent, and a review of spiking networks on neuromorphic hardware
+   (2026-11-30) had 15 of its 20 sources from 2025-26, a median of one citation, and not one of the papers the
+   field is built on (surrogate gradients, ANN-to-SNN conversion), none of which the relevance search returned.
 3. **Rank** every paper by how close its title and abstract are to the question (the embedding model). Library
    papers get no head start, so the month's feed does not crowd out older work.
 4. **Snowball** one hop: the references and citers of the best few cited papers, ranked the same way. One hop from
    any 2023 paper on the topic reaches the papers it builds on.
-5. **Floor.** Papers below ``RELEVANCE_FLOOR`` are not sources. Each part of the question is then checked against
+5. **Floor.** Papers below ``RELEVANCE_FLOOR`` are not sources. Of those above it, the best by relevance are, but
+   ``ESTABLISHED`` places go to the most cited, so the papers a field is built on are not crowded out by recent
+   ones that restate the question in their titles. Each part of the question is then checked against
    the sources nearest to it, by the model (``coverage.judge``: similarity alone calls every MT paper "about"
    hallucination in MT), so the review can say what it found nothing on.
 
@@ -38,6 +44,10 @@ S2_PER_QUERY = 20
 ARXIV_QUERIES = 2
 ARXIV_PER_QUERY = 10
 LIBRARY_PAPERS = 20
+CITED_QUERIES = 2              # searches also run most cited first (Semantic Scholar's bulk search)
+CITED_PER_QUERY = 20
+ESTABLISHED = 5               # of a review's sources, kept for the most cited papers above the floor
+ESTABLISHED_MIN_CITATIONS = 100
 SNOWBALL_SEEDS = 5
 SNOWBALL_MIN_CITATIONS = 10   # a seed must be cited this often, so its neighbours are worth fetching
 SNOWBALL_PER_SEED = 100       # references, and as many citers
@@ -173,6 +183,17 @@ def parse_plan(text: str) -> Plan | None:
     return Plan(queries, concepts, by_model=True, subject=subject.strip()[:120]) if queries and concepts else None
 
 
+def _stems(text: str) -> set[str]:
+    return {w[:5] for w in words(text) if len(w) > 3}
+
+
+def grounded(concepts: list[str], query: str) -> list[str]:
+    """The parts that share a word with the question. The 9B adds neighbouring subjects as parts ("catastrophic
+    forgetting mitigation" for a question on machine unlearning), which the review then reported as missing."""
+    asked = _stems(query)
+    return [c for c in concepts if _stems(c) & asked]
+
+
 def make_plan(query: str, chat: Chat | None) -> Plan:
     """The model's searches and parts of the question, or the rules' when it cannot give them."""
     if chat is not None:
@@ -180,6 +201,7 @@ def make_plan(query: str, chat: Chat | None) -> Plan:
             text, *_ = chat(plan_messages(query), PLAN_TOKENS)
             if (found := parse_plan(text)) is not None:
                 found.subject = found.subject or head(query)
+                found.concepts = grounded(found.concepts, query) or rule_concepts(query) or [query]
                 return found
             logger.warning(f"Review plan: the model's answer was not usable: {text[:200]!r}")
         except Exception as exc:
@@ -225,6 +247,17 @@ class Searcher:
             return []
         return [p for p in (s2_paper(r) for r in raw if isinstance(r, dict)) if p]
 
+    def s2_cited(self, query: str, limit: int = CITED_PER_QUERY) -> list[dict]:
+        """Papers matching ``query``'s words, most cited first (bulk search matches words, not meaning)."""
+        try:
+            data = self.client._request("GET", "/paper/search/bulk",
+                                        {"query": query, "sort": "citationCount:desc", "fields": S2_FIELDS}) or {}
+        except Exception as exc:
+            logger.warning(f"Review search: Semantic Scholar's bulk search failed for {query!r}: {exc}")
+            return []
+        rows = [r for r in data.get("data") or [] if isinstance(r, dict)]
+        return [p for p in (s2_paper(r) for r in rows) if p][:limit]
+
     def arxiv(self, query: str, limit: int = ARXIV_PER_QUERY) -> list[dict]:
         from athena.search.arxiv_live import search_arxiv
         return [p for p in search_arxiv(query, limit=limit) if p.get("abstract")]
@@ -247,13 +280,35 @@ class Searcher:
         return out
 
 
+def _keys(p: dict) -> tuple[set[str], set[str]]:
+    """What identifies a paper across its records, and what it may match: its title, its arXiv ID and its DOI, and
+    its title without a short name before a colon, which matches another record's whole title only (the preprint
+    "GraphCast: Learning skillful medium-range global weather forecasting" is the Science paper "Learning skillful
+    medium-range global weather forecasting", cited twice in one review on 2026-11-30), not another such remainder
+    ("Diffusion: A Survey of Methods and Applications" is not "GNNs: A Survey of Methods and Applications")."""
+    title = _normalise_title(p.get("title"))
+    ids = {f"title:{title}"} if title else set()
+    arxiv = p.get("arxiv_id") or (p.get("id") if p.get("source") == "arxiv" else None)
+    if arxiv and (m := re.match(r"(\d{4}\.\d{4,5})(?:v\d+)?$", str(arxiv))):
+        ids.add(f"arxiv:{m.group(1)}")
+    if p.get("doi"):
+        ids.add(f"doi:{str(p['doi']).lower()}")
+    matches = set(ids) | ({f"rest:{title}"} if title else set())
+    name, colon, rest = (p.get("title") or "").partition(":")
+    if colon and len(name.split()) <= 3 and len(rest.split()) >= 4:
+        ids.add(f"rest:{_normalise_title(rest)}")
+        matches.add(f"title:{_normalise_title(rest)}")
+    return ids, matches
+
+
 def _dedupe(papers: list[dict], seen: set[str] | None = None) -> list[dict]:
+    """``seen`` holds what the papers kept so far are known by; a paper matching any of it is a second record."""
     seen = set() if seen is None else seen
     out = []
     for p in papers:
-        key = _normalise_title(p.get("title"))
-        if key and key not in seen:
-            seen.add(key)
+        ids, matches = _keys(p)
+        if ids and not matches & seen:
+            seen |= ids
             out.append(p)
     return out
 
@@ -300,6 +355,7 @@ class Ranker:
             except Exception as exc:
                 logger.warning(f"Review search: no embedding model, ranking by words: {exc}")
         self._docs: dict[str, np.ndarray] = {}
+        self._scored: list[dict] = []   # every paper scored so far, so a fallback to words rescores them all
 
     def _vectors(self, papers: list[dict]) -> None:
         todo = [p for p in papers if _normalise_title(p.get("title")) not in self._docs]
@@ -317,6 +373,10 @@ class Ranker:
             except Exception as exc:
                 logger.warning(f"Review search: embedding the papers failed, ranking by words: {exc}")
                 self.method = "words"
+                # Papers scored by meaning earlier (0.6-0.8) would all pass the words' floor (0.35): one scale.
+                papers = self._scored + papers
+        seen = {id(p) for p in self._scored}
+        self._scored += [p for p in papers if id(p) not in seen and not seen.add(id(p))]
         for p in papers:
             if self.method == "meaning":
                 vec = self._docs[_normalise_title(p.get("title"))]
@@ -336,6 +396,21 @@ class Ranker:
         return RELEVANCE_FLOOR if self.method == "meaning" else LEXICAL_FLOOR
 
 
+def select(ranked: list[dict], floor: float, limit: int) -> list[dict]:
+    """The sources: the papers at or above ``floor`` best by rank, with ``ESTABLISHED`` of the ``limit`` places for the
+    most cited of them (at least ``ESTABLISHED_MIN_CITATIONS``), in rank order."""
+    above = [p for p in ranked if p["relevance"] >= floor]
+    reserved = min(ESTABLISHED, limit // 4)
+    cited = sorted((p for p in above if (p.get("citation_count") or 0) >= ESTABLISHED_MIN_CITATIONS),
+                   key=lambda p: -(p.get("citation_count") or 0))[:reserved]
+    keep = {id(p) for p in cited}
+    for p in above:
+        if len(keep) >= limit:
+            break
+        keep.add(id(p))
+    return [p for p in above if id(p) in keep]
+
+
 def find_sources(query: str, chat: Chat | None = None, embed: Embed | None = None, searcher: Searcher | None = None,
                  limit: int = 20, progress: Callable[[str], None] | None = None, plan: Plan | None = None) -> Found:
     """The papers an abstracts review is written from: planned searches, ranked by relevance, one snowball hop."""
@@ -350,7 +425,8 @@ def find_sources(query: str, chat: Chat | None = None, embed: Embed | None = Non
     seen: set[str] = set()
     s2 = [searcher.s2(q) for q in plan.queries]
     arxiv = [searcher.arxiv(q) for q in plan.queries[:ARXIV_QUERIES]]
-    pool = _dedupe(interleave(*s2, *arxiv) + searcher.library(query), seen)[:POOL_MAX]
+    cited = [searcher.s2_cited(q) for q in plan.queries[:CITED_QUERIES]]
+    pool = _dedupe(interleave(*s2, *arxiv, *cited) + searcher.library(query), seen)[:POOL_MAX]
 
     say("Ranking the papers")
     ranker = Ranker(query, plan.concepts, embed)
@@ -366,7 +442,7 @@ def find_sources(query: str, chat: Chat | None = None, embed: Embed | None = Non
         ranker.score(extra)
         pool = sorted(pool + extra, key=lambda p: -p["rank"])
 
-    sources = [p for p in pool if p["relevance"] >= ranker.floor][:limit]
+    sources = select(pool, ranker.floor, limit)
     concepts = {c: max((p["concepts"][i] for p in sources if i < len(p.get("concepts") or [])), default=0.0)
                 for i, c in enumerate(plan.concepts)}
     judged = False
@@ -377,7 +453,14 @@ def find_sources(query: str, chat: Chat | None = None, embed: Embed | None = Non
             sources, key=lambda p: -(p["concepts"][i] if i < len(p.get("concepts") or []) else 0))[:NEAREST]]
             for i, c in enumerate(plan.concepts)}
         if (verdicts := judge("the papers a literature search found", query, near, chat)) is not None:
-            concepts, judged = verdicts, True
+            # The judge sees titles only and is strict, which suits a map claiming a question; for a search it
+            # said "nothing found" on the question's own subject (machine unlearning, 2026-11-30: "removing
+            # training data influence", best source 0.77; "gradient unlearning techniques", 0.84) while passing a
+            # part at 0.59. A part a source is this close to is covered.
+            from athena.evolution.coverage import STRICT_FLOOR
+            concepts = {c: max(v, 1.0 if ranker.method == "meaning" and concepts.get(c, 0.0) >= STRICT_FLOOR else 0.0)
+                        for c, v in verdicts.items()}
+            judged = True
     logger.info(f"Review search: {len(pool)} papers, {len(sources)} at or above {ranker.floor} ({ranker.method}); "
                 f"parts {concepts} (judged: {judged})")
     return Found(papers=pool, sources=sources, concepts=concepts, queries=plan.queries, searched=len(pool),

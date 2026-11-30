@@ -22,7 +22,8 @@ BATCH = 8               # claims per call
 EVIDENCE_CHARS = 1500   # per source
 VERIFY_TOKENS = 400
 CITATION = re.compile(r"\[(\d+(?:\s*[,–-]\s*\d+)*)\]")
-SENTENCE_END = re.compile(r"(?<=[.!?])(?:\s*\[[\d,\s–-]+\])*\s+(?=[A-Z\"“(])")
+# A sentence ends at . ! or ?, with any citations written after it ("…poorly.[2] Next") still its own.
+SENTENCE_END = re.compile(r"(?<=[.!?])((?:\s*\[[\d,\s–-]+\])*)\s+(?=[A-Z\"“(])")
 
 Chat = Callable[[list[dict], int], tuple[str, int, int]]
 
@@ -47,10 +48,11 @@ def _numbers(group: str) -> list[int]:
 
 
 def sentences(line: str) -> list[tuple[int, int]]:
-    """(start, end) of each sentence of one line, its trailing citations included."""
-    out, start = [], 0
+    """(start, end) of each sentence of one line, its trailing citations included. The first starts after the
+    line's indent and list marker, so removing it leaves the item's bullet."""
+    out, start = [], len(re.match(r"\s*(?:(?:[-*]|\d+\.)\s+)?", line).group(0))
     for m in SENTENCE_END.finditer(line):
-        out.append((start, m.start()))
+        out.append((start, m.start() + len(m.group(1))))
         start = m.end()
     if start < len(line):
         out.append((start, len(line)))
@@ -98,6 +100,12 @@ def _strip(sentence: str, drop: set[int]) -> str:
     return re.sub(r"[ \t]+([.,;:])", r"\1", CITATION.sub(fix, sentence)).rstrip()
 
 
+def _tidy(line: str) -> str:
+    """Runs of spaces a removal left inside a line made one, the line's own indent (a nested list item's) kept."""
+    indent = re.match(r"[ \t]*", line).group(0)
+    return indent + re.sub(r"[ \t]{2,}", " ", line[len(indent):]).rstrip()
+
+
 def verify(text: str, evidence: dict[int, str], chat: Chat) -> tuple[str, dict]:
     """``text`` without the citations its sources do not support. Returns the text and counts of the verdicts."""
     found = claims(text)
@@ -141,7 +149,11 @@ def verify(text: str, evidence: dict[int, str], chat: Chat) -> tuple[str, dict]:
             new = _strip(sentence, drop[i])
         lines[c.line] = line[:c.start] + new + line[c.end:]
     edited = {found[i].line for i in drop}
+    original = text.split("\n")
+    for k in edited:   # a paragraph whose first sentence went no longer starts with the space after it
+        if not original[k][:1].isspace():
+            lines[k] = lines[k].lstrip()
     # A line the check emptied goes, list markers and all.
     lines = [ln for k, ln in enumerate(lines) if k not in edited or not re.fullmatch(r"\s*(?:[-*]|\d+\.)?\s*", ln)]
-    out = "\n".join(re.sub(r"[ \t]{2,}", " ", ln).rstrip() for ln in lines)
+    out = "\n".join(_tidy(ln) for ln in lines)
     return re.sub(r"\n{3,}", "\n\n", out).strip(), counts
