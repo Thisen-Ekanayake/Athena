@@ -338,6 +338,7 @@ def api(store, monkeypatch):
     app.dependency_overrides[get_db] = session
     monkeypatch.setattr(registry, "prepare_soon", lambda model_id, benchmark=True: None)
     monkeypatch.setattr(loading, "router_models", lambda url: [])
+    monkeypatch.setattr(loading, "router_listing", lambda url: None)
     monkeypatch.setattr(files, "roots", lambda: [str(registry.REPO / "models")])
     registry.write_presets()
     yield TestClient(app)
@@ -351,6 +352,13 @@ def test_the_admin_sees_models_with_their_contexts(api):
     assert names["qwen3.5-9b"]["used_for"] == ["default chat model"]
     assert body["writable"] and body["gpu"]["name"] == "RTX"
     assert body["servers"]["gpu"]["online"] is False
+
+
+def test_a_router_with_no_presets_is_online(api, monkeypatch):
+    """The CPU router serves nothing while every model is on the GPU; it is running all the same."""
+    monkeypatch.setattr(loading, "router_listing", lambda url: [] if "8081" in url else None)
+    servers = api.get("/api/v1/models").json()["servers"]
+    assert servers["cpu"]["online"] is True and servers["gpu"]["online"] is False
 
 
 def test_the_browser_opens_any_folder_but_system_ones(api, tmp_path):

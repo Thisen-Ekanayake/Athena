@@ -172,6 +172,7 @@ def test_unload_waits_until_the_router_lets_go(monkeypatch):
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(loading, "router_models", lambda url: [])
+    monkeypatch.setattr(loading, "router_listing", lambda url: None)   # neither router answers
     from athena.model_server import gpu
     monkeypatch.setattr(gpu, "gpu", lambda: None)
     return TestClient(app)
