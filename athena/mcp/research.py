@@ -166,6 +166,8 @@ def register(mcp: MCPServer) -> None:
             await common.progress(ctx, 0, None, f"Waiting for your review already being written: {busy['title']}")
             return ("Another review of yours was still being written, so Athena finished that one first:\n\n"
                     + await wait_review(ctx, busy["id"]))
+        # The job id first, so a client that moves the call to the background can wait_for it (feedback 2026-11-12).
+        await common.progress(ctx, 0, None, f"Started the review (job review:{started['id']})")
         return await wait_review(ctx, started["id"])
 
     @common.tool(mcp, TASK)
@@ -259,6 +261,7 @@ def register(mcp: MCPServer) -> None:
         except common.StillRunning:
             pass  # the rules' proposal stands, as in the web app
         topic = await common.post(ctx, "/evolution/topics", _new_topic(proposal))
+        await common.progress(ctx, 0, None, f"Started building the map {topic['name']} (job map:{topic['slug']})")
         return await wait_map(ctx, topic["slug"], built_now=True)
 
     @common.tool(mcp, TASK)

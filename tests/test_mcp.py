@@ -205,6 +205,7 @@ async def test_a_review_is_written_by_athena_and_returned_whole(fake):
     assert fake.sent("POST", "/reviews") == [{"topic_slug": "peft"}]
     assert "## References" in text and "http://athena.test/reviews/r1" in text and "grounded in the map PEFT" in text
     assert "Writing (running)" in progress
+    assert progress[0] == "Started the review (job review:r1)"   # a client that backgrounds the call can wait_for it
 
 
 async def test_a_long_review_hands_back_a_job_to_wait_for(fake, monkeypatch):
@@ -274,6 +275,7 @@ async def test_a_new_map_is_proposed_built_and_returned(fake):
     assert sent["anchors"] == [{"openalex_id": "W1", "alt_ids": ["W9"]}, {"openalex_id": "W2", "alt_ids": []}]
     assert "Built the map Graph Transformers" in text and "300 papers" in text and "Map A:" in text
     assert "Fetching citations" in progress
+    assert "Started building the map Graph Transformers (job map:graph-transformers)" in progress
 
 
 async def test_an_existing_map_is_returned_not_built_again(fake):
@@ -422,7 +424,8 @@ EDITION = {
 
 async def test_a_conference_edition_reads_as_text(fake):
     fake.on("GET", "/conferences/acl", EDITION)
-    error, text = await call("conference_overview", {"venue": "acl", "kinds": ["main", "findings"]})
+    # Venues and kinds as people write them.
+    error, text = await call("conference_overview", {"venue": "ACL", "kinds": ["Main", "findings"]})
     assert not error
     assert "# ACL 2026: 4400 papers (2300 main, 2100 findings)" in text
     assert "LLM agents and tool use: 15.0% (600) (+4.2 pts)" in text and "(−1.1 pts)" in text
@@ -456,7 +459,7 @@ async def test_comparing_venues_in_a_year(fake):
         "topics": [{"id": 1, "name": "Reasoning"}], "missing": ["eacl"],
         "venues": [{"name": "ACL", "papers": 100, "sorted": 100, "topics": {"1": 30}},
                    {"name": "EMNLP", "papers": 200, "sorted": 200, "topics": {"1": 20}}]})
-    error, text = await call("compare_conferences", {"venues": ["acl", "emnlp", "eacl"], "year": 2026})
+    error, text = await call("compare_conferences", {"venues": ["ACL", "emnlp", "EACL "], "year": 2026})
     assert not error and "Reasoning | 30.0% | 10.0%" in text and "No 2026 edition: eacl." in text
 
 
