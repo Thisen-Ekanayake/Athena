@@ -45,24 +45,29 @@ def _vote(session: Session, weights: dict[UUID, float],
           require_keywords: str | None = None) -> tuple[EvoTopic | None, list[dict]]:
     if not weights:
         return None, []
-    rows = session.execute(select(EvoTopicPaper.paper_id, EvoTopic)
+    rows = session.execute(select(EvoTopicPaper.paper_id, EvoTopic, EvoTopicPaper.score_detail)
                            .join(EvoTopic, EvoTopicPaper.topic_id == EvoTopic.id)
                            .where(EvoTopicPaper.paper_id.in_(list(weights)), EvoTopic.status == "ready")).all()
     if require_keywords is not None:
-        rows = [(pid, t) for pid, t in rows if _mentions_keywords(require_keywords, t)]
+        rows = [(pid, t, d) for pid, t, d in rows if _mentions_keywords(require_keywords, t)]
     score: dict[UUID, float] = defaultdict(float)
     papers: dict[UUID, int] = defaultdict(int)
+    on_topic: dict[UUID, int] = defaultdict(int)
     topics = {}
-    for paper_id, topic in rows:
+    for paper_id, topic, detail in rows:
         score[topic.id] += weights[paper_id]
         papers[topic.id] += 1
+        on_topic[topic.id] += (detail or {}).get("relevance", 1) > 0
         topics[topic.id] = topic
     if not score:
         return None, []
-    ranking = [{"slug": topics[t].slug, "score": round(v, 3), "papers": papers[t]}
+    ranking = [{"slug": topics[t].slug, "score": round(v, 3), "papers": papers[t], "on_topic": on_topic[t]}
                for t, v in sorted(score.items(), key=lambda kv: -kv[1])]
     best = max(score, key=score.get)
-    if papers[best] < MIN_PAPERS or score[best] < MIN_SHARE * sum(score.values()):
+    # The papers must be the map's own, not ones it took in through citations: the embodied-navigation robustness
+    # map holds 34 federated learning papers its keywords call off-topic (relevance 0), and "Federated learning"
+    # found that map instead of building one (2026-11-30). A map's papers with no relevance score count as its own.
+    if papers[best] < MIN_PAPERS or on_topic[best] < MIN_PAPERS or score[best] < MIN_SHARE * sum(score.values()):
         return None, ranking
     return topics[best], ranking
 

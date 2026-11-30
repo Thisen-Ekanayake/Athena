@@ -109,6 +109,17 @@ class TestCandidatesAndAnchors:
                  p.Candidate("W2", "Tracking objects as points", 2020, 9000, "method", semantic=True)]
         assert p.pick_anchors(cands) == ["W1"]
 
+    def test_niche_title_matches_give_way_to_the_fields_own_papers(self):
+        """A query that describes a field: the titles repeating it were cited 69 and 6 times, SimCLR 17,457."""
+        cands = [p.Candidate("W1", "Contrastive self-supervised representation learning for sensing", 2021, 69,
+                             "method", title_match=True),
+                 p.Candidate("W2", "In-domain contrastive self-supervised representation learning", 2024, 6,
+                             "method", title_match=True),
+                 p.Candidate("W3", "A Simple Framework for Contrastive Learning of Visual Representations", 2020,
+                             17457, "method", semantic=True),
+                 p.Candidate("W4", "Supervised Contrastive Learning", 2020, 7391, "method", semantic=True)]
+        assert "W3" in p.pick_anchors(cands)
+
 
 class TestPropose:
     def test_propose_end_to_end(self):
@@ -130,6 +141,13 @@ class TestPropose:
         assert [c["openalex_id"] for c in out["candidates"]][0] == "W5"  # most cited first
         assert all("abstract" not in c for c in out["candidates"])
         assert "_abstracts" not in p.public(out)
+
+    def test_a_long_query_still_gets_keywords(self):
+        """Six words are too many for one keyword; without the model the proposal had none, and the map could not
+        be created."""
+        client = FakeOpenAlex([work("W1", "Deep learning for time series forecasting: a survey", 2021, 900)], [])
+        out = p.propose("Deep learning for time series forecasting", client)
+        assert out["keywords"] == ["time series forecasting"]
 
 
 class FakeClassifier:

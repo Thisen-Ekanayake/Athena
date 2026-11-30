@@ -274,6 +274,20 @@ class TestAugment:
         _, candidates, _ = self.run()
         assert "W30" in candidates
 
+    def test_an_openalex_record_under_another_papers_title_is_renamed(self):
+        """OpenAlex's record for GIN (arXiv 1810.00826) carried a Kolmogorov-Arnold title; a renamed preprint
+        whose Semantic Scholar record is the little-cited arXiv one keeps its published title."""
+        self.c3.title, self.c3.cited_by_count = "Formal Semantics for Kolmogorov-Arnold Networks", 4228
+        self.s2_papers["ARXIV:2401.00003"] |= {"title": "How Powerful are Graph Neural Networks?",
+                                               "citationCount": 11012, "externalIds": {"ArXiv": "2401.00003"}}
+        self.c1.title, self.c1.cited_by_count = "Sparse adapters, as published", 2744
+        self.s2_papers["ARXIV:2401.00001"] |= {"externalIds": {"ArXiv": "2401.00001"}}
+        _, candidates, stats = self.run()
+        assert candidates["W12"].title == "How Powerful are Graph Neural Networks?"
+        assert candidates["W10"].title == "Sparse adapters, as published"   # S2's record: 10 citations
+        assert stats["s2_titles_repaired"] == 1 and stats["s2_title_mismatch"] == 1
+        assert set(candidates["W12"].s2_refs) >= {"W1", "W2"}               # and its references are used
+
     def test_fills_missing_reference_lists(self):
         _, candidates, stats = self.run()
         assert set(candidates["W12"].s2_refs) >= {"W1", "W2"}

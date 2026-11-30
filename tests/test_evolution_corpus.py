@@ -1,6 +1,8 @@
 """Tests for building a topic corpus from seeds (selection only; no network)."""
 from __future__ import annotations
 
+import pytest
+
 from athena.evolution.config import TopicConfig
 from athena.evolution.corpus import Seed, _citer_bound, search_terms, select_corpus
 from athena.core.openalex import Work
@@ -93,6 +95,25 @@ class TestDuplicatesAndYears:
         kept = corpus.papers["FRCNN"]
         assert kept.merged_ids == ["FRCNN-arxiv"]
         assert kept.work.arxiv_id == "1504.08083"  # the preprint's link carries over
+
+    def test_a_preprint_renamed_on_publication_merges_by_its_arxiv_id(self):
+        s1, s2 = work("S1"), work("S2")
+        pub = work("G", ["S1", "S2"], year=2018, cited_by=186, title="GRAINS: Generative Recursive Autoencoders "
+                   "for INdoor Scenes", arxiv_id="1807.09193")
+        pre = work("G-arxiv", ["S1", "S2"], year=2018, cited_by=53, title="GRAINS", arxiv_id="1807.09193")
+        corpus = build([s1, s2], [pub, pre])
+        assert "G" in corpus.papers and "G-arxiv" not in corpus.papers
+        assert corpus.papers["G"].merged_ids == ["G-arxiv"]
+
+    def test_an_arxiv_id_on_an_unrelated_record_does_not_merge(self):
+        """OpenAlex tagged a points-of-interest paper with MS MARCO's arXiv ID; no title word in common but "a"."""
+        s1, s2 = work("S1"), work("S2")
+        marco = work("M", ["S1", "S2"], title="MS MARCO: A Human Generated MAchine Reading COmprehension Dataset",
+                     arxiv_id="1611.09268")
+        poi = work("P", ["S1", "S2"], title="Analysis of Points of Interests Recommended for a Leisure Walk",
+                   arxiv_id="1611.09268")
+        corpus = build([s1, s2], [marco, poi])
+        assert "M" in corpus.papers and "P" in corpus.papers
 
     def test_seed_title_and_year_are_trusted(self):
         s1 = work("S1", year=2025, title="LoRA Fine-Tuning of a 3B Code LLM")
@@ -207,6 +228,23 @@ class TestOpenAlexSearchAndSkippedS2:
         corpus, _ = self.run(s2=True, s2_keyless=False)
         assert corpus.stats["s2"].startswith("skipped")
         assert set(corpus.papers) == {"S1", "S2"}
+
+    def test_a_semantic_scholar_still_rate_limited_does_not_fail_the_build(self, monkeypatch):
+        import httpx
+
+        def limited(*args, **kwargs):
+            request = httpx.Request("POST", "https://api.semanticscholar.org/graph/v1/paper/batch")
+            raise httpx.HTTPStatusError("429", request=request, response=httpx.Response(429, request=request))
+        monkeypatch.setattr(self.c, "augment_with_s2", limited)
+        corpus, _ = self.run(s2=True)
+        assert corpus.stats["s2"].startswith("partial") and set(corpus.papers) == {"S1", "S2"}
+
+    def test_a_semantic_scholar_bug_still_fails_the_build(self, monkeypatch):
+        def broken(*args, **kwargs):
+            raise KeyError("paperId")
+        monkeypatch.setattr(self.c, "augment_with_s2", broken)
+        with pytest.raises(KeyError):
+            self.run(s2=True)
 
 
 class TestRecentYears:
