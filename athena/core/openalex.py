@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -53,6 +54,23 @@ FIELD_IDS = {
     "Health Professions": 36,
 }
 SEMANTIC_MAX = 50  # search.semantic returns at most 50 works
+
+
+class _RedactKey(logging.Filter):
+    """httpx logs every request's URL at INFO, and under uvicorn and Celery that reaches api.log and the workers'
+    logs: with it, the OpenAlex key, which goes in the query string (``_fetch``)."""
+
+    PARAM = re.compile(r"(api_key=)[^&\s\"']+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "api_key=" in message:
+            record.msg, record.args = self.PARAM.sub(r"\1REDACTED", message), ()
+        return True
+
+
+if not any(isinstance(f, _RedactKey) for f in logging.getLogger("httpx").filters):
+    logging.getLogger("httpx").addFilter(_RedactKey())
 
 
 class OpenAlexBudgetError(RuntimeError):
