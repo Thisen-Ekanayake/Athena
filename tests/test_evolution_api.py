@@ -207,6 +207,7 @@ def test_proposal_queues_the_9b_when_it_can_run(client):
     assert body["refine"]["status"] == "pending" and "_abstracts" not in body
     assert enqueue.call_args.args == ("athena.evolution.tasks.refine_proposal", ["a" * 32])
     assert enqueue.call_args.kwargs["expires"] == 180
+    assert enqueue.call_args.kwargs["queue"] == "celery"   # not behind the map builds on the evolution queue
     assert c.get(f"/api/v1/evolution/proposals/{'a' * 32}").json()["anchors"] == ["W1"]
     assert "evoprop:" + "a" * 32 in redis.store
 

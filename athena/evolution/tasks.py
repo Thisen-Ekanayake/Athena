@@ -23,7 +23,8 @@ def build_search_topic(slug: str, asked: bool = True) -> dict:
 
 @celery_app.task
 def refine_proposal(proposal_id: str) -> str:
-    """Ask the 9B to improve a search's topic proposal. Enqueued with an expiry: a busy GPU skips it."""
+    """Ask the 9B to improve a search's topic proposal. Runs on the general worker, so a map being built does not
+    hold it up; enqueued with an expiry, so a refinement nobody took in time is skipped."""
     from athena.evolution.propose import run_refinement
     return run_refinement(proposal_id)
 

@@ -28,7 +28,8 @@ celery_app.conf.update(
         # Topic builds run on their own single-concurrency worker (run_native.sh starts it).
         'athena.evolution.tasks.build_topic': {'queue': 'evolution'},
         'athena.evolution.tasks.build_search_topic': {'queue': 'evolution'},
-        'athena.evolution.tasks.refine_proposal': {'queue': 'evolution'},
+        # One short 9B call someone waits for: the general worker, not behind the evolution queue's map builds.
+        'athena.evolution.tasks.refine_proposal': {'queue': 'celery'},
         'athena.evolution.tasks.process_full_text': {'queue': 'evolution'},
         'athena.evolution.tasks.run_gpu_lane': {'queue': 'evolution'},
         # Map refreshes (athena.evolution.refresh): every step but the method-name fetch needs the evolution worker.
