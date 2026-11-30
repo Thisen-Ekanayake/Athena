@@ -215,10 +215,26 @@ def query_map(ctx: Context, args: dict) -> tuple[str, dict]:
     with _session() as session:
         topic = _find_map(session, str(args.get("map") or ""))
         if aspect == "gaps":
+            # Each statement with the paper that made it, as a numbered source: with the sentence alone the model
+            # answered "the map does not name the papers that raise these problems" (2026-11-30).
             themes = evo.topic_gaps(session, topic).get("themes", [])[:12]
-            lines = [f"- {t['label']} ({t['status']}, {t.get('first_year')}–{t.get('last_year')})"
-                     + (f": “{t['examples'][0]['sentence']}”" if t.get("examples") else "") for t in themes]
-            return (f"Open problems in {topic.name}:\n" + ("\n".join(lines) or "none recorded"),
+            lines = []
+            for t in themes:
+                lines.append(f"- {t['label']} ({t['status']}, {t.get('first_year')}–{t.get('last_year')}, "
+                             f"{t.get('size') or '?'} statements)")
+                for ex in (t.get("examples") or [])[:2]:
+                    paper = ex.get("stated_by") or ex.get("paper") or {}
+                    title = f"{paper.get('title') or 'a paper of the map'} ({paper.get('year') or 'n.d.'})"
+                    n = ctx.add_source({"kind": "map", "title": title, "link": f"/evolution/{topic.slug}",
+                                        "excerpt": (ex.get("sentence") or "")[:400], "map": topic.name,
+                                        "section": "open problem"})
+                    lines.append(f"    [{n}] {title}: “{ex.get('sentence')}”")
+                fixed = [f"{p.get('named_method') or p.get('title')} ({p.get('year')})"
+                         for p in (t.get("fixed_by") or [])[:3]]
+                if fixed:
+                    lines.append(f"    taken on by: {'; '.join(fixed)}")
+            return (f"Open problems in {topic.name}, with the papers that state them:\n"
+                    + ("\n".join(lines) or "none recorded"),
                     {"ok": True, "summary": f"{len(themes)} open problems in {topic.name}", "map": topic.slug})
         if aspect == "reading_path":
             path = evo.reading_path(session, topic, ctx.user_id, 8)

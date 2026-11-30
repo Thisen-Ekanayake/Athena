@@ -51,6 +51,7 @@ TITLE_HITS = 50
 TITLE_CANDIDATES = 22
 SEMANTIC_CANDIDATES = 8
 MAX_ANCHORS = 5
+TITLE_SHARE = 100           # title matches anchor a map unless the most cited has under a hundredth of the best's
 MAX_MERGED_ANCHORS = 6      # the 9B's picks plus rule picks from periods it left out
 ANCHOR_GAP_YEARS = 5        # a rule pick this far from every 9B pick covers a period the 9B missed
 MAX_KEYWORDS = 20
@@ -152,6 +153,15 @@ def lint_keywords(keywords: list[str], query: str) -> list[str]:
         words[-1] = _stems([words[-1]])[0]
         out.append(quote_if_short(" ".join(words)))
     return list(dict.fromkeys(out))[:MAX_KEYWORDS]
+
+
+def query_parts(query: str) -> list[str]:
+    """A long query's subjects, for keywords when the whole query is too long for one (over five words): split at
+    "for", "in", "of" and the like, generic parts dropped. "Deep learning for time series forecasting" kept no
+    keyword at all, and the map could not be created (422: keywords must not be empty; 2026-11-30); it gives
+    "time series forecasting"."""
+    parts = re.split(r"\s+(?:for|in|of|on|with|using|via|from|and)\s+", clean_query(query).lower())
+    return [p for p in (" ".join(p.split()) for p in parts) if p and p not in GENERIC]
 
 
 def acronyms(query: str, texts: list[str]) -> list[str]:
@@ -285,8 +295,17 @@ def group_candidates(title_hits: list[Work], semantic_hits: list[Work], query: s
 
 
 def pick_anchors(candidates: list[Candidate]) -> list[str]:
-    """The most-cited method paper per third of the years, the most cited overall, and one survey."""
-    pool = [c for c in candidates if c.title_match and c.year] or [c for c in candidates if c.year]
+    """The most-cited method paper per third of the years, the most cited overall, and one survey.
+
+    Picked from the papers whose titles name the query, unless those are minor next to the others (``TITLE_SHARE``;
+    a title match a hundredth as cited still wins, as "Object tracking" over CenterNet): for a query that
+    describes a field rather than names it, the titles that repeat it are niche ("Contrastive self-supervised
+    representation learning" anchored a 185-paper map on two such papers cited 69 and 6 times, while SimCLR, cited
+    17,457 times, was a candidate; 2026-11-30)."""
+    dated = [c for c in candidates if c.year]
+    titled = [c for c in dated if c.title_match]
+    best = max((c.citations for c in dated), default=0)
+    pool = titled if titled and max(c.citations for c in titled) * TITLE_SHARE >= best else dated
     methods = [c for c in pool if c.kind == "method"] or pool
     picked: list[str] = []
     if methods:
@@ -328,7 +347,7 @@ def propose(query: str, client: OpenAlexClient | None = None) -> dict:
     acr = acronyms(query, texts)
     keywords = lint_keywords([*terms, *acr], query) or [terms[0]]
     inflections, offered = phrases(query, texts, keywords)
-    keywords = lint_keywords([*keywords, *inflections], query)
+    keywords = lint_keywords([*keywords, *inflections], query) or lint_keywords(query_parts(query), query)
     return {
         "id": uuid4().hex,
         "query": query,

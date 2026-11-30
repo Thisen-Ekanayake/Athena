@@ -63,9 +63,9 @@ STALE_MINUTES = 15           # a running review with no progress for this long h
 SYSTEM = ("You write sections of a literature review for researchers who are new to a field. Use only the numbered "
           "sources you are given. Cite every claim with the number of its source in square brackets, like [3] or "
           "[2, 5]. Never cite a number that is not listed, and never invent papers, results or figures. Call each "
-          "paper by the name or title in its source's label, and credit a method only to the source that introduces "
-          "it, not to one that merely mentions it. Write plain, precise prose without headings, unless the task asks "
-          "for them.")
+          "paper by the name or title in its source's label, name its authors only as the label gives them, and "
+          "credit a method only to the source that introduces it, not to one that merely mentions it. Write plain, "
+          "precise prose without headings, unless the task asks for them.")
 STATUS_WORDS = {"persisting": "persisting: papers keep raising it", "new": "new: raised only recently",
                 "addressed": "addressed: later papers take it on", "quiet": "quiet: no longer raised"}
 CITATION = re.compile(r"\[(\d+(?:\s*[,–-]\s*\d+)*)\]")
@@ -91,7 +91,27 @@ class Paper:
     def label(self) -> str:
         name = f"{self.name}: " if self.name and self.name.lower() not in self.title.lower() else ""
         when = f"{self.year}; published {self.published_year}" if self.published_year else self.year or "n.d."
-        return f"{name}{self.title} ({when})"
+        who = self.who()
+        return f"{name}{self.title} ({f'{who}, ' if who else ''}{when})"
+
+    def who(self) -> str:
+        """The authors as a citation names them: "Kipf and Welling", "Gilmer et al.". Without them in the label the
+        9B named authors from memory and got five of seven wrong in one section ("Duvenaud et al." for Gilmer et
+        al.'s MPNN, "Kipf and Welling" for Defferrard et al.'s ChebNet; 2026-11-30), which no abstract contradicts."""
+        names = [_surname(a) for a in self.authors if a and a.strip()]
+        names = [n for n in names if n]
+        if not names:
+            return ""
+        return names[0] if len(names) == 1 else f"{names[0]} and {names[1]}" if len(names) == 2 \
+            else f"{names[0]} et al."
+
+
+def _surname(author: str) -> str:
+    """ "Thomas Kipf" -> Kipf; "Choi, Evelyn" -> Choi."""
+    author = " ".join(author.split())
+    if "," in author:
+        return author.split(",")[0].strip()
+    return author.split(" ")[-1] if author else ""
 
 
 class Registry:
@@ -210,6 +230,27 @@ def published_year(p) -> int | None:
     return None
 
 
+def review_eras(eras: list[tuple[int, int]], most: int = MAX_ERAS) -> list[list[tuple[int, int]]]:
+    """The map's eras in at most ``most`` groups of neighbours, the two spanning the fewest years joined first.
+
+    The history took only the last ``most`` eras, so a review of Graph Neural Networks began in 2020, without
+    Scarselli's GNN, GCN, GAT or MPNN (2026-11-30). Joining keeps the whole history in as many sections."""
+    groups = [[e] for e in sorted(eras)]
+    while len(groups) > most:
+        i = min(range(len(groups) - 1), key=lambda k: (groups[k + 1][-1][1] - groups[k][0][0], -k))
+        groups[i:i + 2] = [groups[i] + groups[i + 1]]
+    return groups
+
+
+def _round_robin(lists: list[list[dict]], n: int) -> list[dict]:
+    """Up to ``n`` items, taking each list's next best in turn, so every era of a joined span is told."""
+    out, k = [], 0
+    while len(out) < n and any(k < len(lst) for lst in lists):
+        out += [lst[k] for lst in lists if k < len(lst)][:n - len(out)]
+        k += 1
+    return out
+
+
 def outline(session, topic, registry: Registry) -> list[Section]:
     """The review's sections for a built map, with each paper's abstract as first evidence."""
     from athena.database import evolution as db
@@ -234,16 +275,23 @@ def outline(session, topic, registry: Registry) -> list[Section]:
 
     sections = [Section("overview", "Overview", task="overview"),
                 Section("history", "How the field developed", by_model=False)]
-    for start, end in eras[-MAX_ERAS:]:
-        picks = sorted((m for m in milestones if m["year"] and start <= m["year"] <= end),
-                       key=lambda m: -m["milestone_score"])[:ERA_MILESTONES]
-        kind = "milestones"
-        if not picks:
-            picks = [{"id": str(p.id), "title": p.title, "year": p.year,
-                      "named_method": getattr(tp, "named_method", None),
-                      "milestone_score": getattr(tp, "milestone_score", 0) or 0}
-                     for tp, p in ranked if p.year and start <= p.year <= end][:ERA_MILESTONES]
-            kind = "most important papers (none is a milestone yet)"
+    for group in review_eras(eras):
+        start, end = group[0][0], group[-1][1]
+        per_era, with_milestones = [], 0
+        for a, b in group:
+            found = sorted((m for m in milestones if m["year"] and a <= m["year"] <= b),
+                           key=lambda m: -m["milestone_score"])
+            with_milestones += bool(found)
+            if not found:
+                found = [{"id": str(p.id), "title": p.title, "year": p.year,
+                          "named_method": getattr(tp, "named_method", None),
+                          "milestone_score": getattr(tp, "milestone_score", 0) or 0}
+                         for tp, p in ranked if p.year and a <= p.year <= b]
+            per_era.append(found)
+        picks = _round_robin(per_era, ERA_MILESTONES)
+        kind = ("milestones" if with_milestones == len(group) else
+                "milestones and most important recent papers" if with_milestones else
+                "most important papers (none is a milestone yet)")
         if not picks:
             continue
         picks.sort(key=lambda m: (m["year"], -m["milestone_score"]))   # told in order of year

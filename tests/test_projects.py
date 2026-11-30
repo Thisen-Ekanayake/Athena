@@ -563,6 +563,24 @@ def test_an_unknown_map_lists_the_maps(env):
     assert info["summary"] == "no map called 'transformers'"   # the step shown on the page stays short
 
 
+@pytestmark_api
+def test_a_maps_open_problems_come_with_the_papers_that_state_them(env, monkeypatch):
+    from athena.database import evolution as evo
+    from athena.projects import tools
+    paper = {"id": str(uuid4()), "title": "Parameter-Efficient Fine-Tuning for Foundation Models", "year": 2025}
+    monkeypatch.setattr(evo, "topic_gaps", lambda session, topic: {"themes": [{
+        "label": "Limited theoretical understanding", "status": "persisting", "first_year": 2021, "last_year": 2025,
+        "size": 56, "examples": [{"sentence": "Understanding PEFT's mechanisms remains a challenge.",
+                                  "paper": paper, "stated_by": None}],
+        "fixed_by": [{"title": "The Expressive Power of Low-Rank Adaptation", "year": 2023}]}]})
+    ctx = tools.Context(user_id=uuid4(), project_id=None, conversation_id=uuid4(), message_id=None)
+    text, info = tools.execute(ctx, "query_map", {"map": "peft", "aspect": "gaps"})
+    assert info["ok"] and "56 statements" in text
+    assert "[1] Parameter-Efficient Fine-Tuning for Foundation Models (2025): “Understanding PEFT's" in text
+    assert "taken on by: The Expressive Power of Low-Rank Adaptation (2023)" in text
+    assert ctx.sources[0]["title"] == "Parameter-Efficient Fine-Tuning for Foundation Models (2025)"
+
+
 def test_searches_are_capped_and_papers_keep_their_numbers(monkeypatch):
     from athena.projects import tools
     from athena.search import arxiv_live, local, semantic_scholar

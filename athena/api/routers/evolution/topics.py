@@ -78,10 +78,11 @@ class TopicCreateRequest(BaseModel):
         return v
 
 
-def _enqueue(task: str, args: list, **options) -> None:
-    """Send a task to the evolution worker by name, so the API never imports the worker's code."""
+def _enqueue(task: str, args: list, queue: str = "evolution", **options) -> None:
+    """Send a task to a worker by name (the evolution worker unless ``queue`` says otherwise), so the API never
+    imports the worker's code."""
     from athena.pipeline.celery_app import celery_app
-    celery_app.send_task(task, args=args, queue="evolution", **options)
+    celery_app.send_task(task, args=args, queue=queue, **options)
 
 
 def _clean(values: list[str], limit: int, max_len: int) -> list[str]:
@@ -135,8 +136,11 @@ def create_proposal(body: ProposalRequest, r: redis_lib.Redis = Depends(get_redi
         proposal["refine"] = {"status": "pending", "deadline": time.time() + proposals.REFINE_WAIT_SECONDS}
         proposals.save(r, proposal)
         try:
-            # Expires unstarted if a GPU lane holds the evolution queue; the rules' proposal then stands.
-            _enqueue("athena.evolution.tasks.refine_proposal", [proposal["id"]],
+            # The general worker's queue, not the evolution one: behind a map being built (half an hour), every
+            # refinement expired unstarted, and maps built back to back got only the rules' keywords (NeRF's three,
+            # which left 3D Gaussian Splatting and Instant-NGP off-topic; 2026-11-30). It still expires if no
+            # worker takes it in time, and the rules' proposal then stands.
+            _enqueue("athena.evolution.tasks.refine_proposal", [proposal["id"]], queue="celery",
                      expires=proposals.REFINE_WAIT_SECONDS)
         except Exception as exc:  # no broker: the rules' proposal is still useful
             logger.warning(f"Could not queue the proposal refinement: {exc}")

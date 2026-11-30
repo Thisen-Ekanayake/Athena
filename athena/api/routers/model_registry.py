@@ -143,7 +143,8 @@ def _view() -> dict:
     rows = registry.snapshot()
     speeds = stats.estimates()
     gpu_url, cpu_url = llm.chat_base_url(), registry.cpu_base_url()
-    listed = {"gpu": loading.router_models(gpu_url), "cpu": loading.router_models(cpu_url)}
+    answered = {"gpu": loading.router_listing(gpu_url), "cpu": loading.router_listing(cpu_url)}
+    listed = {kind: rows or [] for kind, rows in answered.items()}
     status = {m.get("id"): ((m.get("status") or {}).get("value"), (m.get("status") or {}).get("failed"))
               for kind in listed for m in listed[kind]}
     benches = stats.benches()
@@ -185,7 +186,7 @@ def _view() -> dict:
     for kind, url in (("gpu", gpu_url), ("cpu", cpu_url)):
         ids = {m.get("id") for m in listed[kind]}
         loaded = [m.get("id") for m in listed[kind] if (m.get("status") or {}).get("value") == "loaded"]
-        servers[kind] = {"url": url, "online": bool(listed[kind]), "serves_registry": wanted[kind] <= ids,
+        servers[kind] = {"url": url, "online": answered[kind] is not None, "serves_registry": wanted[kind] <= ids,
                          "missing": sorted(wanted[kind] - ids)[:5], "loaded": loaded}
     from athena.pipeline import reembed
     return {"models": out, "gpu": gpu.gpu(), "servers": servers, "benchmark": bench.status(),

@@ -35,6 +35,7 @@ from athena.core.openalex import OpenAlexClient, Work, arxiv_year
 from athena.core.semantic_scholar import (
     CANDIDATE_FIELDS, S2Paper, S2Ref, SemanticScholarAuthError, SemanticScholarClient, lookup_id,
 )
+from athena.core.semantic_scholar import _is_transient as _s2_transient
 
 # OpenAlex work types that are never research contributions.
 EXCLUDED_TYPES = {"paratext", "erratum", "retraction", "editorial", "letter", "peer-review", "supplementary-materials"}
@@ -261,6 +262,19 @@ class _PoolIndex:
         return f"title:{key}" if len(key) >= 15 else (f"title:{key}|{year}" if year else None)
 
 
+def _openalex_title_is_wrong(work: Work, paper: S2Paper) -> bool:
+    """The OpenAlex record is this arXiv paper under another title: GIN (arXiv 1810.00826, "How Powerful are Graph
+    Neural Networks?", 728 citers in its map) was "Formal Semantics for Kolmogorov-Arnold Network Representations of
+    Operational Games", and ChebNet "Advances In Deep Learning On Graphs (GSP'18 Workshop)" (2026-11-30).
+
+    Both records carry the same arXiv ID and year, and Semantic Scholar's is cited at least as often. A preprint
+    renamed when published fails the last test: Semantic Scholar then matched a little-cited arXiv-only record,
+    and OpenAlex's published title is the one to keep."""
+    return bool(work.arxiv_id and paper.arxiv_id and work.arxiv_id.lower() == paper.arxiv_id.lower()
+                and (work.year is None or paper.year is None or abs(work.year - paper.year) <= 1)
+                and paper.citation_count >= max(work.cited_by_count or 0, 50))
+
+
 def _s2_lookup(wid: str, work: Work) -> str | None:
     return lookup_id(work.arxiv_id, work.doi, wid)
 
@@ -345,7 +359,7 @@ def augment_with_s2(s2: SemanticScholarClient, oa: OpenAlexClient, seed_works: d
 
     index = _PoolIndex()
     matched: dict[str, S2Paper] = {}
-    mismatched = 0
+    mismatched = repaired = 0
     for wid, work in pool.items():
         paper = found.get(lookups[wid]) if lookups[wid] else None
         if paper is None:
@@ -353,9 +367,14 @@ def augment_with_s2(s2: SemanticScholarClient, oa: OpenAlexClient, seed_works: d
             continue
         # A DOI can point at the wrong OpenAlex record (LoRA's arXiv DOI did), so titles must agree.
         if not same_title(seed_titles.get(wid) or work.title, paper.title):
-            mismatched += 1
-            index.add(wid, work)
-            continue
+            if wid in seed_titles or not _openalex_title_is_wrong(work, paper):
+                mismatched += 1
+                index.add(wid, work)
+                continue
+            logger.info(f"OpenAlex's title for {wid} is another paper's; using Semantic Scholar's: "
+                        f"{work.title!r} -> {paper.title!r}")
+            work.title = paper.title
+            repaired += 1
         matched[wid] = paper
         work.s2_paper_id = paper.paper_id
         work.s2_cited_by_count = paper.citation_count
@@ -405,6 +424,7 @@ def augment_with_s2(s2: SemanticScholarClient, oa: OpenAlexClient, seed_works: d
         "s2_matched": len(matched) - added,
         "s2_unmatched": len(pool) - len(matched),
         "s2_title_mismatch": mismatched,
+        "s2_titles_repaired": repaired,
         "s2_refs_added": refs_added,
         "s2_outside_wanted": len(wanted),
         "s2_outside_on_topic": len(on_topic),
@@ -447,13 +467,48 @@ def _accept(pool: dict[str, Work], accepted: set[str], min_links: int) -> set[st
     return accepted
 
 
+def _title_words(title: str) -> set[str]:
+    """A title's words longer than three letters ("for", "the" and "of" say nothing about which paper it is)."""
+    return {w for w in title_key(title).split() if len(w) > 3}
+
+
 def _merge_duplicates(works: dict[str, Work], seed_ids: set[str]) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """Group records with the same normalised title; map each to a canonical id (a seed, else the most cited)."""
-    groups: dict[str, list[str]] = defaultdict(list)
+    """Group records of the same paper: the same normalised title, or the same arXiv ID; map each to a canonical
+    id (a seed, else the most cited).
+
+    By title alone, a preprint renamed when it was published stayed twice in its map ("A Survey on Generative
+    Diffusion Models" and "...Model", "GRAINS" and "GRAINS: Generative Recursive Autoencoders for INdoor Scenes"):
+    79 such pairs across 18 maps on 2026-11-30, all but one sharing an arXiv ID. An arXiv ID joins two records only
+    when their titles share a word, since OpenAlex now and then tags a record with another paper's ID.
+    """
+    parent = {wid: wid for wid in works}
+
+    def root(w: str) -> str:
+        while parent[w] != w:
+            parent[w] = parent[parent[w]]
+            w = parent[w]
+        return w
+
+    def join(a: str, b: str) -> None:
+        parent[root(a)] = root(b)
+
+    first: dict[str, str] = {}
+    by_arxiv: dict[str, str] = {}
     for wid, work in works.items():
         key = title_key(work.title)
         # Short titles ("Fast R-CNN") only merge within the same year, so generic ones do not collide.
-        groups[key if len(key) >= 15 else f"{key}|{_first_seen(work)}"].append(wid)
+        key = key if len(key) >= 15 else f"{key}|{_first_seen(work)}"
+        if key in first:
+            join(wid, first[key])
+        else:
+            first[key] = wid
+        if work.arxiv_id:
+            other = by_arxiv.setdefault(work.arxiv_id, wid)
+            if other != wid and _title_words(work.title) & _title_words(works[other].title):
+                join(wid, other)
+    groups: dict[str, list[str]] = defaultdict(list)
+    for wid in works:
+        groups[root(wid)].append(wid)
     canonical: dict[str, str] = {}
     merged: dict[str, list[str]] = {}
     for members in groups.values():
@@ -608,6 +663,14 @@ def build_corpus(client: OpenAlexClient, seeds: list[Seed], config: TopicConfig,
             # Only without keyless use: the build goes on with OpenAlex alone, and a rebuild adds it later.
             logger.warning(f"Skipping Semantic Scholar: {exc}")
             s2_stats = {"s2": f"skipped ({exc})"}
+        except Exception as exc:
+            # Still rate-limited (or down) after the client's patience: Semantic Scholar only adds to the map, so
+            # the build goes on with what it has rather than fail after its OpenAlex work (2026-11-30: 15 minutes
+            # of 429s on /paper/batch while other work shared the key).
+            if not _s2_transient(exc):
+                raise
+            logger.warning(f"Semantic Scholar did not answer in time; building without the rest of it: {exc}")
+            s2_stats = {"s2": "partial (Semantic Scholar rate-limited or unavailable; a refresh adds the rest)"}
     stage("Selecting the papers linked to the anchors")
     corpus = select_corpus(seed_works, candidates, seeds, config)
     corpus.stats.update({"openalex_requests": client.requests, "openalex_spent_usd": round(client.spent_usd, 4),

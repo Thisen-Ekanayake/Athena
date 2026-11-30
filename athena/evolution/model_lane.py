@@ -369,7 +369,8 @@ EVOLUTION_QUEUE = "evolution"  # the Celery queue (a Redis list) the single evol
 
 def _step_aside() -> None:
     """Between batches of backlog work: raise ``StepAside`` when other work waits on the evolution queue (a map
-    someone is building, a full-text request, a proposal), so it does not wait hours behind maps nobody asked about.
+    someone is building, a full-text request), so it does not wait hours behind maps nobody asked about. Proposal
+    refinements run on the general worker, and take the 9B's turn as work someone asked for.
     Work someone asked for never steps aside, and backlog runs never step aside for each other (each would see the
     other waiting, and they would swap places forever)."""
     from athena.model_server import turns

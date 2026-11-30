@@ -58,6 +58,9 @@ class FakeSearcher:
                       pid="guerreiro"),
                 paper("Beam search for SMT", "beam statistical")]
 
+    def s2_cited(self, query):
+        return [paper("Neural Machine Translation by Jointly Learning to Align", "attention nmt", cites=30000)]
+
     def arxiv(self, query):
         return [paper("HalOmi benchmark", "hallucination omission nmt", source="arxiv")]
 
@@ -87,12 +90,13 @@ def test_sources_are_ranked_by_relevance_snowballed_and_floored():
             judged.append(messages[-1]["content"])
             return '{"P1": "HalOmi benchmark", "P2": "none"}', 1, 1
         return plan, 1, 1
-    found = review_search.find_sources("hallucination in NMT", chat, fake_embed, searcher)
+    found = review_search.find_sources("hallucination in NMT and ZWJ loss", chat, fake_embed, searcher)
     titles = [p["title"] for p in found.sources]
     assert searcher.asked == ["hallucination nmt", "omission"] and searcher.expanded == ["guerreiro"]
     assert "The Curious Case of Hallucinations in NMT" in titles             # reached by the snowball
     assert "Beam search for SMT" not in titles and "Multilingual LLM traces" not in titles   # below the floor
-    assert found.method == "meaning" and found.searched == 5
+    assert "Neural Machine Translation by Jointly Learning to Align" not in titles   # most cited, but off the topic
+    assert found.method == "meaning" and found.searched == 6
     assert found.judged and found.uncovered == ["ZWJ loss"]                  # no source on it
     assert "P1: hallucination\n  - " in judged[0]                           # judged from the nearest sources
 
@@ -130,6 +134,25 @@ def test_unsupported_citations_and_then_uncited_sentences_are_removed():
     assert out == ("Kaldi is a toolkit for speech recognition [1]. It also builds translation systems [2].\n"
                    "Hallucinations are detected by similarity [4]. Plain sentence.")
     assert counts["no"] == 2 and counts["partly"] == 1 and counts["sentences_removed"] == 1
+
+
+def test_a_citation_written_after_the_period_is_checked_with_its_sentence():
+    """"…poorly.[2] Next" : the [2] belongs to the first sentence, and was checked by neither before."""
+    text = "GNNs pass messages.[1] They scale poorly. [2] They are popular [3]."
+    assert [c.cited for c in verify.claims(text)] == [[1], [2], [3]]
+
+    def chat(messages, max_tokens):
+        import json
+        claims = [ln.split(":", 1)[0] for ln in messages[-1]["content"].splitlines() if ln.startswith("C")]
+        return json.dumps({k: "no" if "(cites [2])" in ln else "yes" for k, ln in zip(
+            claims, [ln for ln in messages[-1]["content"].splitlines() if ln.startswith("C")])}), 1, 1
+
+    out, counts = verify.verify(text, {1: "Message passing.", 2: "Fast.", 3: "Popular."}, chat)
+    assert counts["checked"] == 3 and counts["no"] == 1
+    assert out == "GNNs pass messages.[1] They are popular [3]."
+    out, _ = verify.verify("They scale poorly [2]. They are popular [3].\n  - Indented [2]. Kept [3].",
+                           {2: "Fast.", 3: "Popular."}, chat)
+    assert out == "They are popular [3].\n  - Kept [3]."   # no space left where the first sentence was
 
 
 def test_an_unreadable_check_keeps_the_text():
@@ -286,3 +309,74 @@ def test_a_map_is_used_only_when_the_questions_subject_names_it():
     plan = review_search.parse_plan('{"subject": "failure modes of NLLB-200", "queries": ["nllb errors"], '
                                     '"concepts": ["omission errors"]}')
     assert plan.subject == "failure modes of NLLB-200"
+
+
+def test_a_ranker_that_loses_the_embedder_rescores_everything_by_words():
+    """The snowball's papers failed to embed: the first papers' meaning scores must not stand against the words'
+    floor, or every one of them passes it."""
+    import numpy as np
+    calls = []
+
+    def embed(texts, instruct):
+        calls.append(len(texts))
+        if len(calls) > 3:
+            raise RuntimeError("model swapped out")
+        return np.ones((len(texts), 4)) / 2.0   # every paper scores 1.0 by meaning
+
+    ranker = review_search.Ranker("graph neural network scalability", ["graph neural network"], embed)
+    first = [{"title": f"Bread recipes {i}", "abstract": "Baking."} for i in range(3)]
+    ranker.score(first)
+    assert ranker.method == "meaning" and all(p["relevance"] == 1.0 for p in first)
+    later = [{"title": "Scaling graph neural network training", "abstract": "Graph neural network scalability."}]
+    ranker.score(later)
+    assert ranker.method == "words"
+    assert all(p["relevance"] < ranker.floor for p in first) and later[0]["relevance"] >= ranker.floor
+
+
+def test_some_places_go_to_the_most_cited_papers_above_the_floor():
+    """Recent papers restating the question score highest; the field's classics, just below, still get places."""
+    recent = [{"title": f"Recent {i}", "relevance": 0.80 - i * 0.001, "citation_count": 1} for i in range(30)]
+    classics = [{"title": f"Classic {i}", "relevance": 0.70, "citation_count": 2000 - i} for i in range(8)]
+    off_topic = [{"title": "Famous but off the topic", "relevance": 0.50, "citation_count": 90000}]
+    chosen = review_search.select(recent + classics + off_topic, 0.65, 20)
+    titles = [p["title"] for p in chosen]
+    assert len(chosen) == 20 and titles[:15] == [f"Recent {i}" for i in range(15)]
+    assert titles[15:] == [f"Classic {i}" for i in range(5)] and "Famous but off the topic" not in titles
+    # Few papers: all of them, and nothing reserved for classics that are not there.
+    assert len(review_search.select(recent[:3], 0.65, 20)) == 3
+
+
+def test_parts_the_question_never_mentions_are_dropped_from_the_plan():
+    plan = ('{"queries": ["machine unlearning"], "concepts": ["removing training data influence", '
+            '"catastrophic forgetting mitigation", "unlearning evaluation benchmarks"]}')
+    got = review_search.make_plan("Machine unlearning: removing the influence of training data from trained models",
+                                  lambda m, t: (plan, 1, 1))
+    assert got.concepts == ["removing training data influence", "unlearning evaluation benchmarks"]
+    only_invented = '{"queries": ["x y"], "concepts": ["catastrophic forgetting"]}'
+    assert review_search.make_plan("machine unlearning", lambda m, t: (only_invented, 1, 1)).concepts == \
+        ["machine unlearning"]   # the rules' parts instead
+
+
+def test_a_part_the_sources_are_close_to_is_covered_whatever_the_strict_judge_says():
+    def chat(messages, max_tokens):
+        if "study given subjects" in messages[0]["content"]:
+            return '{"P1": "none", "P2": "none"}', 1, 1
+        return '{"queries": ["hallucination nmt"], "concepts": ["hallucination in nmt", "ZWJ loss"]}', 1, 1
+    found = review_search.find_sources("hallucination in NMT and ZWJ loss", chat, fake_embed, FakeSearcher())
+    assert found.judged and found.uncovered == ["ZWJ loss"]   # the hallucination sources score 1.0 on part one
+
+
+def test_two_records_of_one_paper_are_one_source():
+    s2 = review_search.s2_paper
+    graphcast_preprint = s2({"paperId": "a", "title": "GraphCast: Learning skillful medium-range global weather "
+                             "forecasting", "abstract": "x", "externalIds": {"ArXiv": "2212.12794"}})
+    graphcast_science = s2({"paperId": "b", "title": "Learning skillful medium-range global weather forecasting",
+                            "abstract": "x", "externalIds": {"DOI": "10.1126/science.adi2336"}})
+    byt5_s2 = s2({"paperId": "c", "title": "ByT5: Towards a token-free future", "abstract": "x",
+                  "externalIds": {"ArXiv": "2105.13626"}})
+    byt5_arxiv = {"id": "2105.13626v3", "title": "ByT5: towards a token-free future with byte-to-byte models",
+                  "abstract": "x", "source": "arxiv"}
+    survey = s2({"paperId": "d", "title": "Diffusion: A Survey of Methods and Applications", "abstract": "x"})
+    other_survey = s2({"paperId": "e", "title": "GNNs: A Survey of Methods and Applications", "abstract": "x"})
+    kept = review_search._dedupe([graphcast_preprint, graphcast_science, byt5_s2, byt5_arxiv, survey, other_survey])
+    assert [p["id"] for p in kept] == ["a", "c", "d", "e"]   # two surveys sharing a remainder stay two

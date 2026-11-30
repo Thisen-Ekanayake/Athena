@@ -4,17 +4,20 @@ Anthology, sorted into a fixed topic list, with award winners, citation counts, 
 """
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import BeforeValidator
 
 from athena.mcp import common
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
-Venue = Literal["all", "acl", "emnlp", "naacl", "eacl", "aacl", "coling", "tacl", "cl"]
-Kind = Literal["main", "findings", "journal"]
+# Agents write venues as people do ("ACL", "EMNLP"); the schema still lists the lower-case names.
+_lower = BeforeValidator(lambda v: v.strip().lower() if isinstance(v, str) else v)
+Venue = Annotated[Literal["all", "acl", "emnlp", "naacl", "eacl", "aacl", "coling", "tacl", "cl"], _lower]
+Kind = Annotated[Literal["main", "findings", "journal"], _lower]
 
 
 def _kinds(kinds: list[Kind] | None) -> str | None:

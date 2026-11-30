@@ -161,3 +161,15 @@ class TestSearch:
         assert client.field_counts(["protein structure prediction"]) == [
             ("Biochemistry, Genetics and Molecular Biology", 5914), ("Computer Science", 643)]
         assert seen[0].url.params["group_by"] == "primary_topic.field.id"
+
+
+def test_the_key_is_kept_out_of_httpx_request_logs(caplog):
+    """httpx logs each request's URL at INFO; the key travels in the query string."""
+    import logging
+    http = httpx.Client(base_url="https://api.openalex.org",
+                        transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"results": []})))
+    client = OpenAlexClient(api_key="sk-secret-key", mailto="", cache_dir="", http=http)
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        client._fetch("/works", {"search": "graph neural networks"})
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "HTTP Request" in logged and "api_key=REDACTED" in logged and "sk-secret-key" not in logged

@@ -73,7 +73,8 @@ def _slots(url: str, preset: str) -> list[dict]:
 def _servers() -> list[dict]:
     out = []
     for kind, url in (("gpu", llm.chat_base_url()), ("cpu", registry.cpu_base_url())):
-        listed = loading.router_models(url)
+        answered = loading.router_listing(url)
+        listed = answered or []
         models = []
         for m in listed:
             status = ((m.get("status") or {}).get("value"))
@@ -87,7 +88,7 @@ def _servers() -> list[dict]:
                            "device": plan.get("device"), "gpu_layers": plan.get("gpu_layers"),
                            "layers": plan.get("layers"), "vram_mb": plan.get("vram_mb"), "ram_mb": plan.get("ram_mb"),
                            "slots": _slots(url, preset) if status == "loaded" else []})
-        out.append({"server": kind, "url": url, "online": bool(listed), "models": models})
+        out.append({"server": kind, "url": url, "online": answered is not None, "models": models})
     return out
 
 

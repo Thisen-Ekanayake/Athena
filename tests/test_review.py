@@ -191,6 +191,34 @@ def test_an_era_without_milestones_is_told_from_its_best_papers(fake_map, monkey
     assert "never on a later one" in recent.task
 
 
+def test_a_long_history_is_joined_into_five_sections_not_cut_to_the_last_five(fake_map, monkeypatch):
+    """Eight eras: the first ones (where the field began) stay; recent single years join up."""
+    topic, session, papers = fake_map
+    eras = [(2005, 2010), (2011, 2016), (2017, 2018), (2019, 2019), (2020, 2020), (2021, 2021), (2022, 2023),
+            (2024, 2025)]
+    monkeypatch.setattr(evo_db, "topic_eras", lambda topic, rows: eras)
+    groups = review.review_eras(eras)
+    assert len(groups) == review.MAX_ERAS and groups[0] == [(2005, 2010)] and groups[-1][-1] == (2024, 2025)
+    assert [g for group in groups for g in group] == eras   # every era is in one section
+    titles = [s.title for s in review.outline(session, topic, review.Registry()) if s.key.startswith("era-")]
+    assert titles == ["2019–2021", "2022–2025"]   # the fake map's papers are 2019-2024; empty spans are left out
+
+
+def test_a_joined_span_tells_each_of_its_eras():
+    old = [{"id": f"o{i}", "milestone_score": 1 - i / 10} for i in range(6)]
+    new = [{"id": "n0", "milestone_score": 0.2}]
+    assert [m["id"] for m in review._round_robin([old, new], 5)] == ["o0", "n0", "o1", "o2", "o3"]
+
+
+def test_a_source_label_names_its_authors_as_a_citation_would():
+    one = review.Paper(key="a", title="GCN", year=2016, authors=["Thomas Kipf", "Max Welling"])
+    many = review.Paper(key="b", title="MPNN", year=2017, authors=["Justin Gilmer", "S. Schoenholz", "P. Riley"])
+    odd = review.Paper(key="c", title="PEARL", year=2025, authors=["Charilaos Kanatsoulis", "Choi, Evelyn"])
+    assert one.label() == "GCN (Kipf and Welling, 2016)" and many.label() == "MPNN (Gilmer et al., 2017)"
+    assert odd.who() == "Kanatsoulis and Choi"
+    assert "name its authors only as the label gives them" in review.SYSTEM
+
+
 def test_a_short_title_for_a_long_question():
     long = ("Failure modes of NLLB-200 and multilingual NMT for low-resource languages: hallucination, omission, "
             "repetition; detection and repair")

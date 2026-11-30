@@ -38,15 +38,21 @@ def _redis():
     return get_redis(decode_responses=True)
 
 
-def router_models(url: str) -> list[dict]:
-    """What a router lists now (no cache); [] when it does not answer."""
+def router_listing(url: str) -> list[dict] | None:
+    """What a router lists now (no cache); None when it does not answer. A running router with no presets (the
+    CPU router when every model is on the GPU) lists nothing, and is still online."""
     from athena.core import llm
     try:
         resp = httpx.get(f"{llm.server_root(url)}/models", timeout=3.0)
         resp.raise_for_status()
         return resp.json().get("data") or []
-    except (httpx.HTTPError, ValueError):
-        return []
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+
+
+def router_models(url: str) -> list[dict]:
+    """What a router lists now (no cache); [] when it does not answer."""
+    return router_listing(url) or []
 
 
 def _status(entry: dict | None) -> str:
